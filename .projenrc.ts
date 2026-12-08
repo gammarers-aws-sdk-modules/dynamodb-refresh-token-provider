@@ -9,7 +9,7 @@ const project = new ProjenTypeScriptProject({
     '@smithy/node-http-handler@^4.14.2',
   ],
   devDeps: [
-    '@gammarers/projen-projects@^0.6.2',
+    '@gammarers/projen-projects@^0.8.4',
   ],
   releaseToNpm: true,
   npmTrustedPublishing: true,
