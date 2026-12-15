@@ -32,7 +32,7 @@
     "organization": false
   },
   "devDependencies": {
-    "@gammarers/projen-projects": "^0.8.4",
+    "@gammarers/projen-projects": "^0.9.1",
     "@stylistic/eslint-plugin": "^2",
     "@types/jest": "^30.0.0",
     "@types/node": "^20",
@@ -55,6 +55,14 @@
     "@aws-sdk/lib-dynamodb": "^3.777.0",
     "@smithy/node-http-handler": "^4.14.2"
   },
+  "keywords": [
+    "aws-sdk",
+    "dynamodb",
+    "oauth2",
+    "refresh-token",
+    "session-revocation",
+    "token-rotation"
+  ],
   "engines": {
     "node": ">= 20.0.0"
   },

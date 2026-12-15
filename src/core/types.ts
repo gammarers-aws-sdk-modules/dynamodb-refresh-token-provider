@@ -117,6 +117,16 @@ export type StoreOptions = {
    * @defaultValue false
    */
   revokeSessionOnReuse?: boolean;
+
+  /**
+   * Seconds after `rotatedAt` during which presenting that token again is not reuse.
+   *
+   * {@link RefreshTokenStore.rotate} inserts another token for the same subject and session.
+   * The presented row's `rotatedAt` stays put, so the window does not move, and the earlier
+   * successor stays valid. `0` disables the window. A retry in the same second is reuse.
+   * @defaultValue 0
+   */
+  reuseGraceSeconds?: number;
 };
 
 /**
@@ -313,6 +323,10 @@ export interface RefreshTokenStore {
   /**
    * Validates the current token, marks it rotated, inserts the successor row, and returns the new token.
    *
+   * When {@link StoreOptions.reuseGraceSeconds} is greater than 0 and `rotatedAt` is within that
+   * many seconds, this inserts another token instead of reporting reuse. The presented row's
+   * `rotatedAt` stays unchanged, and the earlier successor stays valid.
+   *
    * When reuse is detected and {@link StoreOptions.revokeSessionOnReuse} is enabled, the
    * implementation may revoke the whole session before throwing.
    *
@@ -321,11 +335,18 @@ export interface RefreshTokenStore {
    * @throws {@link DynamodbRefreshTokenProviderInvalidError} When the token is invalid, no row exists, or the
    *   stored row is malformed.
    * @throws {@link DynamodbRefreshTokenProviderExpiredError} When `expiresAt` is not after `now`.
-   * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the row has `revokedAt` set.
-   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated, or the current
-   *   token's condition failed during rotation. May include `subjectId` / `sessionId` from the store row.
-   * @throws {@link DynamodbRefreshTokenProviderRotateError} When rotation failed for a reason other than
-   *   reuse (e.g. throttling or a transaction conflict). The token is not consumed and may be retried.
+   * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the token row has `revokedAt` set,
+   *   the session or session-subject marker is revoked, or the token's subject generation is stale.
+   *   A revocation `ConditionCheck` failure inside the transaction is the same error, as is a
+   *   current-token condition failure when the returned item has numeric `revokedAt`
+   *   (a concurrent `revoke`). Session revocation does not run for that failure.
+   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated outside
+   *   `reuseGraceSeconds`, or the current token's condition failed during rotation and the returned
+   *   item has no numeric `revokedAt` and is outside that window (a concurrent rotate, or the item
+   *   was not returned). May include `subjectId` / `sessionId` from the store row.
+   * @throws {@link DynamodbRefreshTokenProviderRotateError} When the transaction was canceled for
+   *   another reason (throttling, a transaction conflict, or a successor insert failure), including
+   *   a grace reissue. The presented token is not consumed and may be retried.
    * @throws {@link DynamodbRefreshTokenProviderAbortError} When `params.abortSignal` is aborted.
    */
   rotate(params: RotateParams): Promise<RotateResult>;

@@ -10,6 +10,11 @@ import {
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 
 import {
+  cancellationReasonItem,
+  conditionFailureRevokedAt,
+  conditionFailureRotatedAt,
+} from './core/condition-failure-predicates';
+import {
   DynamodbRefreshTokenProviderAbortError,
   DynamodbRefreshTokenProviderExpiredError,
   DynamodbRefreshTokenProviderInvalidError,
@@ -20,6 +25,7 @@ import {
 } from './core/errors';
 import { base64UrlLength, DEFAULT_RANDOM_TOKEN_BYTES, randomToken, sha256Hex } from './core/hash';
 import { hasNextPage } from './core/paging-predicates';
+import { isWithinReuseGrace } from './core/reuse-grace-predicates';
 import {
   INITIAL_SUBJECT_GENERATION,
   isSessionMarker,
@@ -99,6 +105,12 @@ const CONDITIONAL_CHECK_FAILED_REASON = 'ConditionalCheckFailed';
 const ROTATE_CURRENT_TOKEN_ITEM_INDEX = 0;
 
 /**
+ * Return the current token row when its rotate condition fails.
+ * `revokedAt` and `rotatedAt` fail the same condition, and the row tells them apart.
+ */
+const ROTATE_CONDITION_FAILURE_RETURN_VALUES = 'ALL_OLD';
+
+/**
  * Indexes of the revocation `ConditionCheck`s in an issue transaction.
  * Order is session marker, session-subject marker, subject marker. The token `Put` follows them.
  */
@@ -109,6 +121,12 @@ const ISSUE_REVOCATION_ITEM_INDEXES = [0, 1, 2] as const;
  * They follow the current-token Update (0) and the successor Put (1).
  */
 const ROTATE_REVOCATION_ITEM_INDEXES = [2, 3, 4] as const;
+
+/**
+ * Indexes of the revocation `ConditionCheck`s in a grace reissue.
+ * The successor `Put` is item 0. Order after that is session, session-subject, subject.
+ */
+const GRACE_REISSUE_REVOCATION_ITEM_INDEXES = [1, 2, 3] as const;
 
 /** Session and subject markers loaded before issue or rotate. */
 type FamilyMarkers = {
@@ -189,12 +207,15 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
   /** Random byte length for generated refresh tokens. */
   private readonly tokenBytes: number;
 
+  /** Resolved reuse grace in seconds. 0 disables the window. */
+  private readonly reuseGraceSeconds: number;
+
   /**
    * Creates a provider for the refresh-token table.
    *
    * @param options - Table name, optional region, and {@link StoreOptions}.
-   * @throws {@link DynamodbRefreshTokenProviderValidateError} When `tokenBytes`, `ttlSeconds`, or `ttlDays` is invalid,
-   *   or when `documentClient` and `clientConfig` are both set.
+   * @throws {@link DynamodbRefreshTokenProviderValidateError} When `tokenBytes`, `ttlSeconds`, `ttlDays`, or
+   *   `reuseGraceSeconds` is invalid, or when `documentClient` and `clientConfig` are both set.
    */
   constructor(options: DynamodbRefreshTokenProviderOptions);
   /**
@@ -203,9 +224,9 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * @deprecated Use `new DynamodbRefreshTokenProvider({ tableName, region, ...options })` instead.
    * @param tableName - DynamoDB table name for refresh token items.
    * @param region - AWS region used when this class constructs the DynamoDB client.
-   * @param options - Token lifetime, PK prefix, GSI names, reuse revocation, client injection, or custom endpoint.
-   * @throws {@link DynamodbRefreshTokenProviderValidateError} When `tokenBytes`, `ttlSeconds`, or `ttlDays` is invalid,
-   *   or when `documentClient` and `clientConfig` are both set.
+   * @param options - Token lifetime, PK prefix, GSI names, reuse grace, reuse revocation, client injection, or custom endpoint.
+   * @throws {@link DynamodbRefreshTokenProviderValidateError} When `tokenBytes`, `ttlSeconds`, `ttlDays`, or
+   *   `reuseGraceSeconds` is invalid, or when `documentClient` and `clientConfig` are both set.
    */
   constructor(tableName: string, region: string, options?: StoreOptions);
   constructor(
@@ -219,6 +240,7 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
     this.tableName = this.options.tableName;
 
     this.tokenBytes = this.resolveTokenBytes(this.options.tokenBytes);
+    this.reuseGraceSeconds = this.resolveReuseGraceSeconds(this.options.reuseGraceSeconds);
     this.validateTtlOptions(this.options);
     this.validateClientOptions(this.options);
   }
@@ -292,6 +314,12 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * Updates the previous row’s `ttl` to its `expiresAt` and sets `ttl` on the new Put to the
    * successor’s expiration so DynamoDB can delete both when appropriate.
    *
+   * When {@link StoreOptions.reuseGraceSeconds} is greater than 0 and the presented token's
+   * `rotatedAt` is within that many seconds, this inserts another successor and returns it.
+   * The presented row is not updated, so the window does not move and the earlier successor
+   * stays valid. A concurrent rotate that lands inside the window does the same.
+   * `0` leaves every `rotatedAt` as reuse, including a retry in the same second.
+   *
    * When reuse is detected and {@link StoreOptions.revokeSessionOnReuse} is true, all tokens for
    * the same `sessionId` and `subjectId` are revoked via {@link DynamodbRefreshTokenProvider.revokeSession}
    * before throwing.
@@ -303,12 +331,16 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * @throws {@link DynamodbRefreshTokenProviderExpiredError} When `expiresAt` is not after `now`.
    * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the token row has `revokedAt` set,
    *   the session or session-subject marker is revoked, or the token's subject generation is stale.
-   *   A revocation `ConditionCheck` failure inside the transaction is the same error.
-   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated, or the
-   *   transaction was canceled because the current token's condition failed (concurrent rotate or revoke)
-   *   and no revocation marker condition failed. Includes `subjectId` and `sessionId` from the loaded row.
+   *   A revocation `ConditionCheck` failure inside the transaction is the same error, as is a
+   *   current-token condition failure when the returned item has numeric `revokedAt`
+   *   (a concurrent `revoke`). Session revocation does not run for that failure.
+   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated outside
+   *   `reuseGraceSeconds`, or the transaction was canceled because the current token's condition failed
+   *   and the returned item has no numeric `revokedAt` and is outside that window (a concurrent rotate,
+   *   or the item was not returned). Includes `subjectId` and `sessionId` from the loaded row.
    * @throws {@link DynamodbRefreshTokenProviderRotateError} When the transaction was canceled for any
-   *   other reason (throttling, transaction conflict, successor insert failure). The token is not consumed.
+   *   other reason (throttling, transaction conflict, successor insert failure), including a grace
+   *   reissue. The presented token's `rotatedAt` is not changed by that failure.
    * @throws {@link DynamodbRefreshTokenProviderAbortError} When `params.abortSignal` is aborted, including during
    *   a reuse cascade into {@link DynamodbRefreshTokenProvider.revokeSession}.
    */
@@ -341,6 +373,9 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
       params.abortSignal,
     );
     if (current.rotatedAt) {
+      if (this.rotatedWithinReuseGrace(current.rotatedAt, nowSec)) {
+        return this.reissueWithinReuseGrace(current, generation, nowSec, params.abortSignal);
+      }
       throw await this.handleRefreshTokenReuse(current, now, params.abortSignal);
     }
 
@@ -366,6 +401,7 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
                 ':nextPk': nextPk,
                 ':ttl': current.expiresAt,
               },
+              ReturnValuesOnConditionCheckFailure: ROTATE_CONDITION_FAILURE_RETURN_VALUES,
             },
           },
           {
@@ -394,6 +430,15 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
         throw new DynamodbRefreshTokenProviderRevokedError();
       }
       if (isConditionFailedAt(error, ROTATE_CURRENT_TOKEN_ITEM_INDEX)) {
+        const failedItem = cancellationReasonItem(error, ROTATE_CURRENT_TOKEN_ITEM_INDEX);
+        const revokedAt = conditionFailureRevokedAt(failedItem);
+        if (revokedAt !== undefined) {
+          throw new DynamodbRefreshTokenProviderRevokedError();
+        }
+        const rotatedAt = conditionFailureRotatedAt(failedItem);
+        if (rotatedAt !== undefined && this.rotatedWithinReuseGrace(rotatedAt, nowSec)) {
+          return this.reissueWithinReuseGrace(current, generation, nowSec, params.abortSignal);
+        }
         throw await this.handleRefreshTokenReuse(current, now, params.abortSignal);
       }
       throw new DynamodbRefreshTokenProviderRotateError(undefined, { cause: error });
@@ -406,6 +451,82 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
       refreshTokenExpiresAt: nextRefreshTokenExpiresAt,
     };
   };
+
+  /**
+   * Inserts another successor for a token that was rotated inside the grace window.
+   *
+   * Does not update the presented row. `rotatedAt` stays at the original rotation, and the
+   * earlier successor remains usable.
+   *
+   * @param current - Token row presented again inside the grace window.
+   * @param generation - Subject generation copied onto the new row.
+   * @param nowSec - Current time as Unix seconds.
+   * @param abortSignal - Signal from the rotate call.
+   * @returns Subject, session, new plaintext token, and new expiration.
+   * @throws {@link DynamodbRefreshTokenProviderRevokedError} When a family `ConditionCheck` fails.
+   * @throws {@link DynamodbRefreshTokenProviderRotateError} When the transaction is canceled for
+   *   another reason. The presented token is unchanged.
+   * @throws {@link DynamodbRefreshTokenProviderAbortError} When `abortSignal` is aborted.
+   */
+  private reissueWithinReuseGrace = async (
+    current: LoadedTokenRecord,
+    generation: number,
+    nowSec: number,
+    abortSignal?: AbortSignal,
+  ): Promise<RotateResult> => {
+    const nextRefreshTokenExpiresAt = this.makeExpiresAt(nowSec);
+    const nextRefreshToken = randomToken(this.tokenBytes);
+    const nextHash = sha256Hex(nextRefreshToken);
+    const nextPk = this.getPrimaryKey(nextHash);
+
+    try {
+      await this.sendCommand(new TransactWriteCommand({
+        TransactItems: [
+          {
+            Put: {
+              TableName: this.tableName,
+              Item: {
+                pk: nextPk,
+                subjectId: current.subjectId,
+                sessionId: current.sessionId,
+                createdAt: nowSec,
+                expiresAt: nextRefreshTokenExpiresAt,
+                ttl: nextRefreshTokenExpiresAt,
+                subjectGeneration: generation,
+              },
+              ConditionExpression: ITEM_NOT_EXISTS_CONDITION,
+            },
+          },
+          ...this.familyConditionChecks(current.sessionId, current.subjectId, generation),
+        ],
+      }), abortSignal);
+    } catch (error: unknown) {
+      if (!isTransactionCanceled(error)) {
+        throw error;
+      }
+      if (isRevocationConditionFailed(error, GRACE_REISSUE_REVOCATION_ITEM_INDEXES)) {
+        throw new DynamodbRefreshTokenProviderRevokedError();
+      }
+      throw new DynamodbRefreshTokenProviderRotateError(undefined, { cause: error });
+    }
+
+    return {
+      subjectId: current.subjectId,
+      sessionId: current.sessionId,
+      refreshToken: nextRefreshToken,
+      refreshTokenExpiresAt: nextRefreshTokenExpiresAt,
+    };
+  };
+
+  /**
+   * Whether `rotatedAt` still falls inside the configured reuse grace window.
+   *
+   * @param rotatedAt - Unix seconds when the presented token was rotated.
+   * @param nowSec - Current time as Unix seconds.
+   * @returns `true` when grace is enabled and the presentation is inside the window.
+   */
+  private rotatedWithinReuseGrace = (rotatedAt: number, nowSec: number): boolean =>
+    isWithinReuseGrace(rotatedAt, nowSec, this.reuseGraceSeconds);
 
   /**
    * Sets `revokedAt` on the token row. Missing items succeed (idempotent revoke).
@@ -606,7 +727,8 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * when {@link StoreOptions.revokeSessionOnReuse} is true, then returns {@link DynamodbRefreshTokenProviderReusedError}
    * populated with `subjectId` / `sessionId` from `current` for the caller to throw.
    *
-   * @param current - Token row that indicated reuse (`rotatedAt` set or current-token condition failed).
+   * @param current - Token row that indicated reuse (`rotatedAt` set, or the current-token
+   *   condition failed without a numeric `revokedAt`).
    * @param now - Clock used for `revokedAt` when cascading revoke is enabled.
    * @param abortSignal - Signal from the rotate call. The cascade passes it to `revokeSession`.
    * @returns Reuse error to throw.
@@ -1013,6 +1135,23 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
       return nowSec + ttlSeconds;
     }
     return nowSec + (this.options.ttlDays ?? DEFAULT_TTL_DAYS) * SECONDS_PER_DAY;
+  };
+
+  /**
+   * Resolves and validates {@link StoreOptions.reuseGraceSeconds}.
+   *
+   * Omitted and `0` both disable the window.
+   *
+   * @param reuseGraceSeconds - Optional grace from store options.
+   * @returns A non-negative integer number of seconds.
+   * @throws {@link DynamodbRefreshTokenProviderValidateError} When the value is not a non-negative integer.
+   */
+  private resolveReuseGraceSeconds = (reuseGraceSeconds?: number): number => {
+    const seconds = reuseGraceSeconds ?? 0;
+    if (!Number.isInteger(seconds) || seconds < 0) {
+      throw new DynamodbRefreshTokenProviderValidateError('reuseGraceSeconds must be a non-negative integer');
+    }
+    return seconds;
   };
 
   /**

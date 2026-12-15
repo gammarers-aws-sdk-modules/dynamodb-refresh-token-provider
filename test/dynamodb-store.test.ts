@@ -20,7 +20,7 @@ import {
 
 const mockSend = jest.fn();
 
-const transactionCanceled = (reasons?: ReadonlyArray<{ Code: string }>): Error =>
+const transactionCanceled = (reasons?: readonly unknown[]): Error =>
   Object.assign(new Error('tx'), { name: 'TransactionCanceledException', CancellationReasons: reasons });
 const mockDynamoDBClient = DynamoDBClient as unknown as jest.Mock;
 
@@ -284,6 +284,336 @@ describe('rotate', () => {
     expect(mockSend).toHaveBeenCalledTimes(4);
   });
 
+  it('should issue another token within reuseGraceSeconds without revoking the session', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec - 30,
+          subjectGeneration: 0,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    const out = await store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow });
+
+    expect(mockSend).toHaveBeenCalledTimes(5);
+    const tx = mockSend.mock.calls[4][0] as TransactWriteCommand;
+    expect(tx.input.TransactItems).toHaveLength(4);
+    expect(tx.input.TransactItems?.[0]?.Update).toBeUndefined();
+    expect(tx.input.TransactItems?.[0]?.Put?.ConditionExpression).toBe('attribute_not_exists(pk)');
+    expect(tx.input.TransactItems?.[0]?.Put?.Item).toMatchObject({
+      subjectId: 'sub',
+      sessionId: 'sess',
+      createdAt: nowSec,
+      expiresAt: nowSec + defaultTtlSec,
+      ttl: nowSec + defaultTtlSec,
+      subjectGeneration: 0,
+    });
+    expect(tx.input.TransactItems?.[1]?.ConditionCheck?.Key).toEqual({ pk: 'sess#sess' });
+    expect(tx.input.TransactItems?.[2]?.ConditionCheck?.Key).toEqual({ pk: 'sess#sess#sub' });
+    expect(tx.input.TransactItems?.[3]?.ConditionCheck?.Key).toEqual({ pk: 'sub#sub' });
+    expect(out.subjectId).toBe('sub');
+    expect(out.sessionId).toBe('sess');
+    expect(out.refreshToken.length).toBe(43);
+    expect(out.refreshTokenExpiresAt).toBe(nowSec + defaultTtlSec);
+  });
+
+  it('should treat the reuseGraceSeconds boundary as still inside the window', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec - 30,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds: 30 });
+    await expect(store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow })).resolves.toMatchObject({
+      subjectId: 'sub',
+      sessionId: 'sess',
+      refreshTokenExpiresAt: nowSec + defaultTtlSec,
+    });
+  });
+
+  it('should detect reuse one second after reuseGraceSeconds and revoke the session', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec - 31,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: [{ pk: 'rt#current' }] })
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toMatchObject({
+      name: 'DynamodbRefreshTokenProviderReusedError',
+      subjectId: 'sub',
+      sessionId: 'sess',
+    });
+    expect(mockSend).toHaveBeenCalledTimes(7);
+  });
+
+  it('should keep reuseGraceSeconds 0 from allowing a same-second retry', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds: 0 });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toMatchObject({ name: 'DynamodbRefreshTokenProviderReusedError' });
+    expect(mockSend).toHaveBeenCalledTimes(4);
+  });
+
+  it('should reissue when a concurrent rotate lands inside reuseGraceSeconds', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(transactionCanceled([
+        { Code: 'ConditionalCheckFailed', Item: { rotatedAt: { N: String(nowSec) } } },
+        { Code: 'None' },
+      ]))
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    const out = await store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow });
+
+    expect(mockSend).toHaveBeenCalledTimes(6);
+    const reissue = mockSend.mock.calls[5][0] as TransactWriteCommand;
+    expect(reissue.input.TransactItems).toHaveLength(4);
+    expect(reissue.input.TransactItems?.[0]?.Update).toBeUndefined();
+    expect(reissue.input.TransactItems?.[0]?.Put?.Item).toMatchObject({
+      subjectId: 'sub',
+      sessionId: 'sess',
+      subjectGeneration: 0,
+    });
+    expect(out.refreshToken.length).toBe(43);
+  });
+
+  it('should not reissue when the condition failure item has revokedAt inside reuse grace', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(transactionCanceled([
+        {
+          Code: 'ConditionalCheckFailed',
+          Item: { revokedAt: { N: String(nowSec) }, rotatedAt: { N: String(nowSec) } },
+        },
+        { Code: 'None' },
+      ]));
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toThrow(DynamodbRefreshTokenProviderRevokedError);
+    expect(mockSend).toHaveBeenCalledTimes(5);
+  });
+
+  it('should rethrow a non-cancellation error from a grace reissue', async () => {
+    const throttled = Object.assign(new Error('throttled'), { name: 'ProvisionedThroughputExceededException' });
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(throttled);
+
+    const store = new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds: 30 });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toBe(throttled);
+  });
+
+  it('should map a grace reissue revocation failure to DynamodbRefreshTokenProviderRevokedError', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(transactionCanceled([
+        { Code: 'None' },
+        { Code: 'ConditionalCheckFailed' },
+        { Code: 'None' },
+        { Code: 'None' },
+      ]));
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toThrow(DynamodbRefreshTokenProviderRevokedError);
+    expect(mockSend).toHaveBeenCalledTimes(5);
+  });
+
+  it('should map a non-revocation grace reissue cancellation to DynamodbRefreshTokenProviderRotateError', async () => {
+    const txError = transactionCanceled([
+      { Code: 'ConditionalCheckFailed' },
+      { Code: 'None' },
+      { Code: 'None' },
+      { Code: 'None' },
+    ]);
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+          rotatedAt: nowSec,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(txError);
+
+    const store = new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds: 30 });
+    const promise = store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow });
+    await expect(promise).rejects.toThrow(DynamodbRefreshTokenProviderRotateError);
+    await expect(promise).rejects.toMatchObject({ cause: txError });
+  });
+
+  it('should prefer expiry over reuse grace', async () => {
+    mockSend.mockResolvedValueOnce({
+      Item: {
+        pk: 'rt#current',
+        subjectId: 'sub',
+        sessionId: 'sess',
+        createdAt: 1,
+        expiresAt: nowSec,
+        rotatedAt: nowSec,
+      },
+    });
+
+    const store = new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds: 30 });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toThrow(DynamodbRefreshTokenProviderExpiredError);
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('should prefer revokedAt over reuse grace', async () => {
+    mockSend.mockResolvedValueOnce({
+      Item: {
+        pk: 'rt#current',
+        subjectId: 'sub',
+        sessionId: 'sess',
+        createdAt: 1,
+        expiresAt: futureExpiresAt,
+        rotatedAt: nowSec,
+        revokedAt: nowSec,
+      },
+    });
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      reuseGraceSeconds: 30,
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toThrow(DynamodbRefreshTokenProviderRevokedError);
+    expect(mockSend).toHaveBeenCalledTimes(1);
+  });
+
   it('should revoke session then throw when revokeSessionOnReuse and rotatedAt is set', async () => {
     mockSend
       .mockResolvedValueOnce({
@@ -352,6 +682,7 @@ describe('rotate', () => {
     const update = txCmd.input.TransactItems?.[0]?.Update;
     const put = txCmd.input.TransactItems?.[1]?.Put;
     expect(update?.UpdateExpression).toContain('#ttl');
+    expect(update?.ReturnValuesOnConditionCheckFailure).toBe('ALL_OLD');
     expect(update?.ExpressionAttributeValues).toMatchObject({
       ':ttl': futureExpiresAt,
     });
@@ -367,6 +698,76 @@ describe('rotate', () => {
     expect(out.sessionId).toBe('sess');
     expect(out.refreshToken.length).toBe(43);
     expect(out.refreshTokenExpiresAt).toBe(nowSec + defaultTtlSec);
+  });
+
+  it.each([
+    ['number', { revokedAt: 1 }],
+    ['zero', { revokedAt: 0 }],
+    ['attribute value', { revokedAt: { N: '1' } }],
+    ['revoked and rotated', { revokedAt: { N: '2' }, rotatedAt: { N: '3' } }],
+  ] as const)('should map current-token ConditionalCheckFailed with %s revokedAt to DynamodbRefreshTokenProviderRevokedError', async (_label, item) => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(transactionCanceled([
+        { Code: 'ConditionalCheckFailed', Item: item },
+        { Code: 'None' },
+      ]));
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toThrow(DynamodbRefreshTokenProviderRevokedError);
+    expect(mockSend).toHaveBeenCalledTimes(5);
+  });
+
+  it('should revoke session when current-token ConditionalCheckFailed item has rotatedAt', async () => {
+    mockSend
+      .mockResolvedValueOnce({
+        Item: {
+          pk: 'rt#current',
+          subjectId: 'sub',
+          sessionId: 'sess',
+          createdAt: 1,
+          expiresAt: futureExpiresAt,
+        },
+      })
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({})
+      .mockRejectedValueOnce(transactionCanceled([
+        { Code: 'ConditionalCheckFailed', Item: { rotatedAt: { N: '1' } } },
+        { Code: 'None' },
+      ]))
+      .mockResolvedValueOnce({})
+      .mockResolvedValueOnce({ Items: [{ pk: 'rt#current' }] })
+      .mockResolvedValueOnce({});
+
+    const store = new DynamodbRefreshTokenProvider({
+      tableName: 'tbl',
+      revokeSessionOnReuse: true,
+    });
+    await expect(
+      store.rotate({ refreshToken: VALID_TOKEN, now: fixedNow }),
+    ).rejects.toMatchObject({
+      name: 'DynamodbRefreshTokenProviderReusedError',
+      subjectId: 'sub',
+      sessionId: 'sess',
+    });
+    expect(mockSend).toHaveBeenCalledTimes(8);
   });
 
   it('should map current-token ConditionalCheckFailed to DynamodbRefreshTokenProviderReusedError', async () => {
@@ -801,6 +1202,14 @@ describe('options', () => {
     expect(() => new DynamodbRefreshTokenProvider({ tableName: 'tbl', ttlDays: -1 }))
       .toThrow(new DynamodbRefreshTokenProviderValidateError('ttlDays must be a positive number'));
   });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY])(
+    'should throw DynamodbRefreshTokenProviderValidateError for reuseGraceSeconds %s',
+    (reuseGraceSeconds) => {
+      expect(() => new DynamodbRefreshTokenProvider({ tableName: 'tbl', reuseGraceSeconds }))
+        .toThrow(new DynamodbRefreshTokenProviderValidateError('reuseGraceSeconds must be a non-negative integer'));
+    },
+  );
 
   it('should pass translateConfig to DynamoDBDocumentClient.from', async () => {
     mockSend.mockResolvedValue({});

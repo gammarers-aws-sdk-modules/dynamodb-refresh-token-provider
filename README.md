@@ -13,20 +13,20 @@ TypeScript library that stores **opaque refresh tokens** in **Amazon DynamoDB** 
 - **`DynamodbRefreshTokenProvider`** — single-table design with string partition key `pk` and strongly consistent reads by default.
 - **DynamoDB TTL** — writes `ttl` (Unix seconds) on `Put` and `TransactWriteItems` so expired and rotated rows can be removed automatically when table TTL is enabled.
 - **Logical expiration** — `expiresAt` drives validation; `ttl` is for storage cleanup only.
-- **Rotation safety** — marks the old row as rotated and inserts the successor in one transaction; detects reuse and conflicting updates.
+- **Rotation safety** — marks the old row as rotated and inserts the successor in one transaction; detects reuse and conflicting updates. Optional `reuseGraceSeconds` issues another token when a recently rotated token is presented again, so a lost response or an overlapping refresh is not reuse.
 - **Session revocation (OAuth 2.0 BCP)** — `revokeSession({ sessionId })` writes `revokedAt` on `sess#<sessionId>` (or `sess#<sessionId>#<subjectId>` when `subjectId` is set) and stamps token rows returned by the `sessionId` GSI. `issue` rejects a revoked session. Optional `revokeSessionOnReuse` cascades on reuse detection.
 - **Subject revocation** — `revokeSubject({ subjectId })` increments `generation` on `sub#<subjectId>` and stamps token rows returned by the `subjectId` GSI (logout all devices, password change, account suspension). A later `issue` stores the new generation and succeeds. Older tokens cannot be rotated.
-- **Structured errors** — `DynamodbRefreshTokenProviderValidateError` (invalid constructor options), `DynamodbRefreshTokenProviderInvalidError`, `DynamodbRefreshTokenProviderExpiredError`, `DynamodbRefreshTokenProviderRevokedError` (token, session, or subject generation), `DynamodbRefreshTokenProviderReusedError` (with optional `subjectId` / `sessionId`), and `DynamodbRefreshTokenProviderRotateError` (non-reuse rotate failure such as throttling or a transaction conflict; the token is not consumed and may be retried). All extend `DynamodbRefreshTokenProviderError`. Check a subclass before the base.
+- **Structured errors** — `DynamodbRefreshTokenProviderValidateError` (invalid constructor options), `DynamodbRefreshTokenProviderInvalidError`, `DynamodbRefreshTokenProviderExpiredError`, `DynamodbRefreshTokenProviderRevokedError` (token, session, or subject generation), `DynamodbRefreshTokenProviderReusedError` (with optional `subjectId` / `sessionId`), `DynamodbRefreshTokenProviderRotateError` (non-reuse rotate failure such as throttling or a transaction conflict; the token is not consumed and may be retried), and `DynamodbRefreshTokenProviderAbortError` (`abortSignal` aborted; marker and token `revokedAt` writes that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`). All extend `DynamodbRefreshTokenProviderError`. Check a subclass before the base.
 - **Utilities** — `sha256Hex` and `randomToken` for hashing and token generation aligned with the store.
 - **Injectable DynamoDB client** — pass an existing `DynamoDBDocumentClient`, or a `DynamoDBClientConfig` for credentials, retries, and request handlers.
 
 ## How it works
 
 1. `issue` reads `sess#<sessionId>`, `sess#<sessionId>#<subjectId>`, and `sub#<subjectId>`. It stores that subject's `generation` (0 until the first `revokeSubject`) on the new token. The token row is written only when those markers still allow it.
-2. `rotate` checks the same markers against the generation stored on the current token, and copies that generation onto the successor.
+2. `rotate` checks the same markers against the generation stored on the current token, and copies that generation onto the successor. When `reuseGraceSeconds` is greater than 0 and `rotatedAt` is within that many seconds, `rotate` inserts another token and does not treat the call as reuse. `rotatedAt` on the presented row stays unchanged, and the earlier successor stays valid.
 3. `revokeSession` writes `revokedAt` on the session marker (or the session-subject marker when `subjectId` is set), then stamps `revokedAt` on token rows the session GSI returns. `revokedCount` counts those token updates only. A session marker stays revoked for that session id.
 4. `revokeSubject` adds 1 to `generation` on the subject marker, then stamps token rows the subject GSI returns. The next `issue` for that subject takes the new generation.
-5. A GSI query can miss a token written a moment earlier. The marker write does not. If revocation wins the race inside the transaction, `issue` and `rotate` throw `DynamodbRefreshTokenProviderRevokedError` and the token write is rolled back.
+5. A GSI query can miss a token written a moment earlier. The marker write does not. If a revocation marker wins the race inside the transaction, `issue` and `rotate` throw `DynamodbRefreshTokenProviderRevokedError` and the token write is rolled back. If `revoke` sets `revokedAt` on the current token during `rotate`, the returned item's `revokedAt` selects the same error, and `revokeSessionOnReuse` does not run.
 
 Marker items do not set `sessionId` or `subjectId`, so the GSIs do not return them. They have no `ttl`: a rotated token chain can outlive the configured lifetime, and removing a session marker would let a missed token rotate again. Partition-key prefixes `sess#` and `sub#` are reserved. Do not use them as `pkPrefix`.
 
@@ -74,9 +74,10 @@ const store = new DynamodbRefreshTokenProvider({
   pkPrefix: 'rt#',
   // translateConfig: { marshallOptions: { removeUndefinedValues: true } },
   // documentClient: existingDocumentClient,
-  // clientConfig: { maxAttempts: 3 },
+  // clientConfig: { maxAttempts: 5 }, // more retries when DynamoDB throttles
   // Optional: revoke every token in the session when reuse is detected (OAuth 2.0 BCP)
   // revokeSessionOnReuse: true,
+  // reuseGraceSeconds: 30,
   // sessionIdIndexName: 'sessionId-index',
   // subjectIdIndexName: 'subjectId-index',
 });
@@ -95,7 +96,8 @@ try {
   // rotated.refreshToken, rotated.refreshTokenExpiresAt, rotated.subjectId, rotated.sessionId
 } catch (e) {
   if (e instanceof DynamodbRefreshTokenProviderReusedError) {
-    // already rotated, or a concurrent rotate/revoke won the race
+    // already rotated, or a concurrent rotate won the race
+    // a concurrent revoke throws DynamodbRefreshTokenProviderRevokedError
     // e.sessionId / e.subjectId are set when the store row was loaded
     if (e.sessionId) {
       await store.revokeSession({ sessionId: e.sessionId, subjectId: e.subjectId });
@@ -129,16 +131,14 @@ await store.revokeSubject({ subjectId: 'user-123' });
 
 ### DynamoDB client
 
-By default the provider builds a `DynamoDBClient` from the optional `region` and `endpoint` options, then wraps it with `DynamoDBDocumentClient.from`. When they are omitted, the AWS SDK resolves the region and the matching endpoint (including FIPS, dual-stack, and China partitions). That client uses a Node.js request handler with a **5 second connection timeout** and a **30 second request timeout**. Retries stay at the AWS SDK default (`maxAttempts` 3, standard retry mode) unless `clientConfig` sets them. `clientConfig.requestHandler` replaces the default handler. There is no library wall-clock timeout. Pass `abortSignal` on `issue`, `rotate`, `revoke`, `revokeSession`, or `revokeSubject` to cancel that operation across every DynamoDB request it has not sent yet. A cancel throws `DynamodbRefreshTokenProviderAbortError`. Marker writes and token `revokedAt` updates that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`. Pass `documentClient` to reuse an existing document client, including one created from an X-Ray-wrapped client; `region`, `endpoint`, and these timeouts are not applied in that case. Pass `clientConfig` to supply credentials, retries, or a request handler to the client this provider constructs. Do not set `documentClient` and `clientConfig` together.
+By default the provider builds a `DynamoDBClient` from the optional `region` and `endpoint` options, then wraps it with `DynamoDBDocumentClient.from`. When they are omitted, the AWS SDK resolves the region and the matching endpoint (including FIPS, dual-stack, and China partitions). That client uses a Node.js request handler with a **5 second connection timeout** and a **30 second request timeout**. Retries stay with the AWS SDK unless `clientConfig` sets them. `clientConfig.requestHandler` replaces the default handler. There is no library wall-clock timeout. Pass `abortSignal` on `issue`, `rotate`, `revoke`, `revokeSession`, or `revokeSubject` to cancel that operation across every DynamoDB request it has not sent yet. A cancel throws `DynamodbRefreshTokenProviderAbortError`. Marker writes and token `revokedAt` updates that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`. Pass `documentClient` to reuse an existing document client, including one created from an X-Ray-wrapped client; `region`, `endpoint`, and these timeouts are not applied in that case. Pass `clientConfig` to supply credentials, retries, or a request handler to the client this provider constructs. Do not set `documentClient` and `clientConfig` together.
 
 ```typescript
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { DynamodbRefreshTokenProvider } from 'dynamodb-refresh-token-provider';
 
-const documentClient = DynamoDBDocumentClient.from(
-  new DynamoDBClient({ maxAttempts: 3 }),
-);
+const documentClient = DynamoDBDocumentClient.from(new DynamoDBClient());
 
 const store = new DynamodbRefreshTokenProvider({
   tableName: 'your-refresh-token-table',
@@ -147,8 +147,9 @@ const store = new DynamodbRefreshTokenProvider({
 
 const storeWithConfig = new DynamodbRefreshTokenProvider({
   tableName: 'your-refresh-token-table',
+  // More retries when DynamoDB throttles.
   clientConfig: {
-    maxAttempts: 3,
+    maxAttempts: 5,
   },
 });
 ```
@@ -235,7 +236,7 @@ aws dynamodb update-table \
 
 Constructor: `new DynamodbRefreshTokenProvider(options)` with `DynamodbRefreshTokenProviderOptions` (`tableName` plus every `StoreOptions` field).
 
-Invalid `tokenBytes`, `ttlSeconds`, or `ttlDays`, or setting both `documentClient` and `clientConfig`, throws `DynamodbRefreshTokenProviderValidateError`.
+Invalid `tokenBytes`, `ttlSeconds`, `ttlDays`, or `reuseGraceSeconds`, or setting both `documentClient` and `clientConfig`, throws `DynamodbRefreshTokenProviderValidateError`.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -253,6 +254,7 @@ Invalid `tokenBytes`, `ttlSeconds`, or `ttlDays`, or setting both `documentClien
 | `sessionIdIndexName` | `string` | `'sessionId-index'` | GSI name whose partition key is `sessionId` (required for `revokeSession`). |
 | `subjectIdIndexName` | `string` | `'subjectId-index'` | GSI name whose partition key is `subjectId` (required for `revokeSubject`). |
 | `revokeSessionOnReuse` | `boolean` | `false` | When true, `rotate` calls `revokeSession` for the token’s session before throwing `DynamodbRefreshTokenProviderReusedError`. |
+| `reuseGraceSeconds` | `number` | `0` | Seconds after `rotatedAt` during which presenting that token again is not reuse. `rotate` inserts another token for the same subject and session. The presented row's `rotatedAt` stays unchanged, and the earlier successor stays valid. `0` disables the window, so a retry in the same second is reuse. |
 
 The positional form `new DynamodbRefreshTokenProvider(tableName, region, options?)` still works but is deprecated.
 

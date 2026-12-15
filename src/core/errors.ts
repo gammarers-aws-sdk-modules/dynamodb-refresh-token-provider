@@ -67,6 +67,9 @@ export class DynamodbRefreshTokenProviderExpiredError extends DynamodbRefreshTok
  *
  * {@link DynamodbRefreshTokenProvider.issue} throws this when the session, or the
  * session-subject pair, is already revoked, so no new token row is written.
+ * {@link DynamodbRefreshTokenProvider.rotate} throws this when `revokedAt` is set on the
+ * token row, including when a concurrent `revoke` fails the rotate condition and the
+ * canceled transaction returns that `revokedAt`. The session is not revoked for this error.
  */
 export class DynamodbRefreshTokenProviderRevokedError extends DynamodbRefreshTokenProviderError {
   override readonly name: string = 'DynamodbRefreshTokenProviderRevokedError';
@@ -94,7 +97,9 @@ export type DynamodbRefreshTokenProviderReusedErrorContext = {
 /**
  * Thrown when a refresh token is presented after it has already been rotated (reuse detection),
  * or when the rotate transaction is canceled because the current token's condition failed
- * (a concurrent rotate or revoke won the race).
+ * and the returned item has no numeric `revokedAt` (a concurrent rotate, or no item was returned).
+ * A presentation inside {@link StoreOptions.reuseGraceSeconds} of `rotatedAt` is not this error.
+ * `rotate` inserts another token instead.
  *
  * When `subjectId` / `sessionId` are present, callers can revoke the whole session
  * (e.g. via {@link RefreshTokenStore.revokeSession}) per OAuth 2.0 BCP family revocation.
