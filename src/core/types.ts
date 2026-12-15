@@ -117,6 +117,16 @@ export type StoreOptions = {
    * @defaultValue false
    */
   revokeSessionOnReuse?: boolean;
+
+  /**
+   * Seconds after `rotatedAt` during which presenting that token again is not reuse.
+   *
+   * {@link RefreshTokenStore.rotate} inserts another token for the same subject and session.
+   * The presented row's `rotatedAt` stays put, so the window does not move, and the earlier
+   * successor stays valid. `0` disables the window. A retry in the same second is reuse.
+   * @defaultValue 0
+   */
+  reuseGraceSeconds?: number;
 };
 
 /**
@@ -313,6 +323,10 @@ export interface RefreshTokenStore {
   /**
    * Validates the current token, marks it rotated, inserts the successor row, and returns the new token.
    *
+   * When {@link StoreOptions.reuseGraceSeconds} is greater than 0 and `rotatedAt` is within that
+   * many seconds, this inserts another token instead of reporting reuse. The presented row's
+   * `rotatedAt` stays unchanged, and the earlier successor stays valid.
+   *
    * When reuse is detected and {@link StoreOptions.revokeSessionOnReuse} is enabled, the
    * implementation may revoke the whole session before throwing.
    *
@@ -323,8 +337,9 @@ export interface RefreshTokenStore {
    * @throws {@link DynamodbRefreshTokenProviderExpiredError} When `expiresAt` is not after `now`.
    * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the row has `revokedAt` set,
    *   including when a concurrent revoke fails the current-token condition.
-   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated, or the current
-   *   token's condition failed during rotation and that failure was not caused by `revokedAt`.
+   * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated outside
+   *   `reuseGraceSeconds`, or the current token's condition failed during rotation and that failure
+   *   was not caused by `revokedAt` and was not inside the grace window.
    *   May include `subjectId` / `sessionId` from the store row.
    * @throws {@link DynamodbRefreshTokenProviderRotateError} When rotation failed for a reason other than
    *   reuse (e.g. throttling or a transaction conflict). The token is not consumed and may be retried.

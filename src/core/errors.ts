@@ -98,6 +98,8 @@ export type DynamodbRefreshTokenProviderReusedErrorContext = {
  * Thrown when a refresh token is presented after it has already been rotated (reuse detection),
  * or when the rotate transaction is canceled because the current token's condition failed
  * and the returned item has no numeric `revokedAt` (a concurrent rotate, or no item was returned).
+ * A presentation inside {@link StoreOptions.reuseGraceSeconds} of `rotatedAt` is not this error.
+ * `rotate` inserts another token instead.
  *
  * When `subjectId` / `sessionId` are present, callers can revoke the whole session
  * (e.g. via {@link RefreshTokenStore.revokeSession}) per OAuth 2.0 BCP family revocation.

@@ -13,7 +13,7 @@ TypeScript library that stores **opaque refresh tokens** in **Amazon DynamoDB** 
 - **`DynamodbRefreshTokenProvider`** — single-table design with string partition key `pk` and strongly consistent reads by default.
 - **DynamoDB TTL** — writes `ttl` (Unix seconds) on `Put` and `TransactWriteItems` so expired and rotated rows can be removed automatically when table TTL is enabled.
 - **Logical expiration** — `expiresAt` drives validation; `ttl` is for storage cleanup only.
-- **Rotation safety** — marks the old row as rotated and inserts the successor in one transaction; detects reuse and conflicting updates.
+- **Rotation safety** — marks the old row as rotated and inserts the successor in one transaction; detects reuse and conflicting updates. Optional `reuseGraceSeconds` issues another token when a recently rotated token is presented again, so a lost response or an overlapping refresh is not reuse.
 - **Session revocation (OAuth 2.0 BCP)** — `revokeSession({ sessionId })` writes `revokedAt` on `sess#<sessionId>` (or `sess#<sessionId>#<subjectId>` when `subjectId` is set) and stamps token rows returned by the `sessionId` GSI. `issue` rejects a revoked session. Optional `revokeSessionOnReuse` cascades on reuse detection.
 - **Subject revocation** — `revokeSubject({ subjectId })` increments `generation` on `sub#<subjectId>` and stamps token rows returned by the `subjectId` GSI (logout all devices, password change, account suspension). A later `issue` stores the new generation and succeeds. Older tokens cannot be rotated.
 - **Structured errors** — `DynamodbRefreshTokenProviderValidateError` (invalid constructor options), `DynamodbRefreshTokenProviderInvalidError`, `DynamodbRefreshTokenProviderExpiredError`, `DynamodbRefreshTokenProviderRevokedError` (token, session, or subject generation), `DynamodbRefreshTokenProviderReusedError` (with optional `subjectId` / `sessionId`), and `DynamodbRefreshTokenProviderRotateError` (non-reuse rotate failure such as throttling or a transaction conflict; the token is not consumed and may be retried). All extend `DynamodbRefreshTokenProviderError`. Check a subclass before the base.
@@ -23,7 +23,7 @@ TypeScript library that stores **opaque refresh tokens** in **Amazon DynamoDB** 
 ## How it works
 
 1. `issue` reads `sess#<sessionId>`, `sess#<sessionId>#<subjectId>`, and `sub#<subjectId>`. It stores that subject's `generation` (0 until the first `revokeSubject`) on the new token. The token row is written only when those markers still allow it.
-2. `rotate` checks the same markers against the generation stored on the current token, and copies that generation onto the successor.
+2. `rotate` checks the same markers against the generation stored on the current token, and copies that generation onto the successor. When `reuseGraceSeconds` is greater than 0 and `rotatedAt` is within that many seconds, `rotate` inserts another token and does not treat the call as reuse. `rotatedAt` on the presented row stays unchanged, and the earlier successor stays valid.
 3. `revokeSession` writes `revokedAt` on the session marker (or the session-subject marker when `subjectId` is set), then stamps `revokedAt` on token rows the session GSI returns. `revokedCount` counts those token updates only. A session marker stays revoked for that session id.
 4. `revokeSubject` adds 1 to `generation` on the subject marker, then stamps token rows the subject GSI returns. The next `issue` for that subject takes the new generation.
 5. A GSI query can miss a token written a moment earlier. The marker write does not. If a revocation marker wins the race inside the transaction, `issue` and `rotate` throw `DynamodbRefreshTokenProviderRevokedError` and the token write is rolled back. If `revoke` sets `revokedAt` on the current token during `rotate`, the returned item's `revokedAt` selects the same error, and `revokeSessionOnReuse` does not run.
@@ -77,6 +77,7 @@ const store = new DynamodbRefreshTokenProvider({
   // clientConfig: { maxAttempts: 3 },
   // Optional: revoke every token in the session when reuse is detected (OAuth 2.0 BCP)
   // revokeSessionOnReuse: true,
+  // reuseGraceSeconds: 30,
   // sessionIdIndexName: 'sessionId-index',
   // subjectIdIndexName: 'subjectId-index',
 });
@@ -236,7 +237,7 @@ aws dynamodb update-table \
 
 Constructor: `new DynamodbRefreshTokenProvider(options)` with `DynamodbRefreshTokenProviderOptions` (`tableName` plus every `StoreOptions` field).
 
-Invalid `tokenBytes`, `ttlSeconds`, or `ttlDays`, or setting both `documentClient` and `clientConfig`, throws `DynamodbRefreshTokenProviderValidateError`.
+Invalid `tokenBytes`, `ttlSeconds`, `ttlDays`, or `reuseGraceSeconds`, or setting both `documentClient` and `clientConfig`, throws `DynamodbRefreshTokenProviderValidateError`.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
@@ -254,6 +255,7 @@ Invalid `tokenBytes`, `ttlSeconds`, or `ttlDays`, or setting both `documentClien
 | `sessionIdIndexName` | `string` | `'sessionId-index'` | GSI name whose partition key is `sessionId` (required for `revokeSession`). |
 | `subjectIdIndexName` | `string` | `'subjectId-index'` | GSI name whose partition key is `subjectId` (required for `revokeSubject`). |
 | `revokeSessionOnReuse` | `boolean` | `false` | When true, `rotate` calls `revokeSession` for the token’s session before throwing `DynamodbRefreshTokenProviderReusedError`. |
+| `reuseGraceSeconds` | `number` | `0` | Seconds after `rotatedAt` during which presenting that token again is not reuse. `rotate` inserts another token for the same subject and session. The presented row's `rotatedAt` stays unchanged, and the earlier successor stays valid. `0` disables the window, so a retry in the same second is reuse. |
 
 The positional form `new DynamodbRefreshTokenProvider(tableName, region, options?)` still works but is deprecated.
 

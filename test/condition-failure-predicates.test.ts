@@ -1,4 +1,8 @@
-import { cancellationReasonItem, conditionFailureRevokedAt } from '../src/core/condition-failure-predicates';
+import {
+  cancellationReasonItem,
+  conditionFailureRevokedAt,
+  conditionFailureRotatedAt,
+} from '../src/core/condition-failure-predicates';
 
 const canceled = (reasons: unknown): Error =>
   Object.assign(new Error('tx'), { CancellationReasons: reasons });
@@ -58,5 +62,17 @@ describe('conditionFailureRevokedAt', () => {
     [{ revokedAt: ['1'] }, undefined],
   ] as const)('conditionFailureRevokedAt(%j) is %j', (item, expected) => {
     expect(conditionFailureRevokedAt(item)).toBe(expected);
+  });
+});
+
+describe('conditionFailureRotatedAt', () => {
+  it.each([
+    [undefined, undefined],
+    [{ revokedAt: { N: '1' } }, undefined],
+    [{ rotatedAt: 4 }, 4],
+    [{ rotatedAt: { N: '9' } }, 9],
+    [{ rotatedAt: { N: 'NaN' } }, undefined],
+  ] as const)('conditionFailureRotatedAt(%j) is %j', (item, expected) => {
+    expect(conditionFailureRotatedAt(item)).toBe(expected);
   });
 });

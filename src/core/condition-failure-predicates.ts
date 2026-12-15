@@ -66,6 +66,23 @@ export const cancellationReasonItem = (
 };
 
 /**
+ * Reads one finite timestamp from a condition-failure item.
+ *
+ * @param item - `CancellationReasons` item, when DynamoDB returned one.
+ * @param name - Attribute name (`revokedAt` or `rotatedAt`).
+ * @returns Unix seconds, or `undefined` when the attribute is absent or not a finite number.
+ */
+const conditionFailureEpoch = (
+  item: Record<string, unknown> | undefined,
+  name: string,
+): number | undefined => {
+  if (item === undefined || !(name in item)) {
+    return undefined;
+  }
+  return finiteNumberAttribute(item[name]);
+};
+
+/**
  * `revokedAt` from a current-token condition failure, when that attribute is a finite number.
  *
  * A concurrent revoke and a concurrent rotate fail the same condition. Numeric `revokedAt`
@@ -76,9 +93,16 @@ export const cancellationReasonItem = (
  */
 export const conditionFailureRevokedAt = (
   item: Record<string, unknown> | undefined,
-): number | undefined => {
-  if (item === undefined || !('revokedAt' in item)) {
-    return undefined;
-  }
-  return finiteNumberAttribute(item.revokedAt);
-};
+): number | undefined => conditionFailureEpoch(item, 'revokedAt');
+
+/**
+ * `rotatedAt` from a current-token condition failure, when that attribute is a finite number.
+ *
+ * Used to decide whether that rotate still falls inside `reuseGraceSeconds`.
+ *
+ * @param item - `CancellationReasons` item for the current token, when DynamoDB returned one.
+ * @returns Unix seconds, or `undefined` when `rotatedAt` is absent or not a finite number.
+ */
+export const conditionFailureRotatedAt = (
+  item: Record<string, unknown> | undefined,
+): number | undefined => conditionFailureEpoch(item, 'rotatedAt');
