@@ -26,7 +26,7 @@ TypeScript library that stores **opaque refresh tokens** in **Amazon DynamoDB** 
 2. `rotate` checks the same markers against the generation stored on the current token, and copies that generation onto the successor.
 3. `revokeSession` writes `revokedAt` on the session marker (or the session-subject marker when `subjectId` is set), then stamps `revokedAt` on token rows the session GSI returns. `revokedCount` counts those token updates only. A session marker stays revoked for that session id.
 4. `revokeSubject` adds 1 to `generation` on the subject marker, then stamps token rows the subject GSI returns. The next `issue` for that subject takes the new generation.
-5. A GSI query can miss a token written a moment earlier. The marker write does not. If revocation wins the race inside the transaction, `issue` and `rotate` throw `DynamodbRefreshTokenProviderRevokedError` and the token write is rolled back.
+5. A GSI query can miss a token written a moment earlier. The marker write does not. If a revocation marker wins the race inside the transaction, `issue` and `rotate` throw `DynamodbRefreshTokenProviderRevokedError` and the token write is rolled back. If `revoke` sets `revokedAt` on the current token during `rotate`, the returned item's `revokedAt` selects the same error, and `revokeSessionOnReuse` does not run.
 
 Marker items do not set `sessionId` or `subjectId`, so the GSIs do not return them. They have no `ttl`: a rotated token chain can outlive the configured lifetime, and removing a session marker would let a missed token rotate again. Partition-key prefixes `sess#` and `sub#` are reserved. Do not use them as `pkPrefix`.
 
@@ -95,7 +95,8 @@ try {
   // rotated.refreshToken, rotated.refreshTokenExpiresAt, rotated.subjectId, rotated.sessionId
 } catch (e) {
   if (e instanceof DynamodbRefreshTokenProviderReusedError) {
-    // already rotated, or a concurrent rotate/revoke won the race
+    // already rotated, or a concurrent rotate won the race
+    // a concurrent revoke throws DynamodbRefreshTokenProviderRevokedError
     // e.sessionId / e.subjectId are set when the store row was loaded
     if (e.sessionId) {
       await store.revokeSession({ sessionId: e.sessionId, subjectId: e.subjectId });

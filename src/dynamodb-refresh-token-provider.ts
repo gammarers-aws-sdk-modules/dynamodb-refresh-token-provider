@@ -10,6 +10,10 @@ import {
 import { NodeHttpHandler } from '@smithy/node-http-handler';
 
 import {
+  cancellationReasonItem,
+  conditionFailureRevokedAt,
+} from './core/condition-failure-predicates';
+import {
   DynamodbRefreshTokenProviderAbortError,
   DynamodbRefreshTokenProviderExpiredError,
   DynamodbRefreshTokenProviderInvalidError,
@@ -97,6 +101,12 @@ const CONDITIONAL_CHECK_FAILED_REASON = 'ConditionalCheckFailed';
 
 /** Index of the current-token Update in the rotate `TransactItems`. */
 const ROTATE_CURRENT_TOKEN_ITEM_INDEX = 0;
+
+/**
+ * Return the current token row when its rotate condition fails.
+ * `revokedAt` and `rotatedAt` fail the same condition, and the row tells them apart.
+ */
+const ROTATE_CONDITION_FAILURE_RETURN_VALUES = 'ALL_OLD';
 
 /**
  * Indexes of the revocation `ConditionCheck`s in an issue transaction.
@@ -303,10 +313,13 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * @throws {@link DynamodbRefreshTokenProviderExpiredError} When `expiresAt` is not after `now`.
    * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the token row has `revokedAt` set,
    *   the session or session-subject marker is revoked, or the token's subject generation is stale.
-   *   A revocation `ConditionCheck` failure inside the transaction is the same error.
+   *   A revocation `ConditionCheck` failure inside the transaction is the same error, as is a
+   *   current-token condition failure when the returned item has numeric `revokedAt`
+   *   (a concurrent `revoke`). Session revocation does not run for that failure.
    * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated, or the
-   *   transaction was canceled because the current token's condition failed (concurrent rotate or revoke)
-   *   and no revocation marker condition failed. Includes `subjectId` and `sessionId` from the loaded row.
+   *   transaction was canceled because the current token's condition failed and the returned item
+   *   has no numeric `revokedAt` (a concurrent rotate, or the item was not returned).
+   *   Includes `subjectId` and `sessionId` from the loaded row.
    * @throws {@link DynamodbRefreshTokenProviderRotateError} When the transaction was canceled for any
    *   other reason (throttling, transaction conflict, successor insert failure). The token is not consumed.
    * @throws {@link DynamodbRefreshTokenProviderAbortError} When `params.abortSignal` is aborted, including during
@@ -366,6 +379,7 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
                 ':nextPk': nextPk,
                 ':ttl': current.expiresAt,
               },
+              ReturnValuesOnConditionCheckFailure: ROTATE_CONDITION_FAILURE_RETURN_VALUES,
             },
           },
           {
@@ -394,6 +408,12 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
         throw new DynamodbRefreshTokenProviderRevokedError();
       }
       if (isConditionFailedAt(error, ROTATE_CURRENT_TOKEN_ITEM_INDEX)) {
+        const revokedAt = conditionFailureRevokedAt(
+          cancellationReasonItem(error, ROTATE_CURRENT_TOKEN_ITEM_INDEX),
+        );
+        if (revokedAt !== undefined) {
+          throw new DynamodbRefreshTokenProviderRevokedError();
+        }
         throw await this.handleRefreshTokenReuse(current, now, params.abortSignal);
       }
       throw new DynamodbRefreshTokenProviderRotateError(undefined, { cause: error });
@@ -606,7 +626,8 @@ export class DynamodbRefreshTokenProvider implements RefreshTokenStore {
    * when {@link StoreOptions.revokeSessionOnReuse} is true, then returns {@link DynamodbRefreshTokenProviderReusedError}
    * populated with `subjectId` / `sessionId` from `current` for the caller to throw.
    *
-   * @param current - Token row that indicated reuse (`rotatedAt` set or current-token condition failed).
+   * @param current - Token row that indicated reuse (`rotatedAt` set, or the current-token
+   *   condition failed without a numeric `revokedAt`).
    * @param now - Clock used for `revokedAt` when cascading revoke is enabled.
    * @param abortSignal - Signal from the rotate call. The cascade passes it to `revokeSession`.
    * @returns Reuse error to throw.
