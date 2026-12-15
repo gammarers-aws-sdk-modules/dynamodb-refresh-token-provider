@@ -335,14 +335,18 @@ export interface RefreshTokenStore {
    * @throws {@link DynamodbRefreshTokenProviderInvalidError} When the token is invalid, no row exists, or the
    *   stored row is malformed.
    * @throws {@link DynamodbRefreshTokenProviderExpiredError} When `expiresAt` is not after `now`.
-   * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the row has `revokedAt` set,
-   *   including when a concurrent revoke fails the current-token condition.
+   * @throws {@link DynamodbRefreshTokenProviderRevokedError} When the token row has `revokedAt` set,
+   *   the session or session-subject marker is revoked, or the token's subject generation is stale.
+   *   A revocation `ConditionCheck` failure inside the transaction is the same error, as is a
+   *   current-token condition failure when the returned item has numeric `revokedAt`
+   *   (a concurrent `revoke`). Session revocation does not run for that failure.
    * @throws {@link DynamodbRefreshTokenProviderReusedError} When the token was already rotated outside
-   *   `reuseGraceSeconds`, or the current token's condition failed during rotation and that failure
-   *   was not caused by `revokedAt` and was not inside the grace window.
-   *   May include `subjectId` / `sessionId` from the store row.
-   * @throws {@link DynamodbRefreshTokenProviderRotateError} When rotation failed for a reason other than
-   *   reuse (e.g. throttling or a transaction conflict). The token is not consumed and may be retried.
+   *   `reuseGraceSeconds`, or the current token's condition failed during rotation and the returned
+   *   item has no numeric `revokedAt` and is outside that window (a concurrent rotate, or the item
+   *   was not returned). May include `subjectId` / `sessionId` from the store row.
+   * @throws {@link DynamodbRefreshTokenProviderRotateError} When the transaction was canceled for
+   *   another reason (throttling, a transaction conflict, or a successor insert failure), including
+   *   a grace reissue. The presented token is not consumed and may be retried.
    * @throws {@link DynamodbRefreshTokenProviderAbortError} When `params.abortSignal` is aborted.
    */
   rotate(params: RotateParams): Promise<RotateResult>;

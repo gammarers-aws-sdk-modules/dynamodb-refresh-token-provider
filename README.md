@@ -16,7 +16,7 @@ TypeScript library that stores **opaque refresh tokens** in **Amazon DynamoDB** 
 - **Rotation safety** — marks the old row as rotated and inserts the successor in one transaction; detects reuse and conflicting updates. Optional `reuseGraceSeconds` issues another token when a recently rotated token is presented again, so a lost response or an overlapping refresh is not reuse.
 - **Session revocation (OAuth 2.0 BCP)** — `revokeSession({ sessionId })` writes `revokedAt` on `sess#<sessionId>` (or `sess#<sessionId>#<subjectId>` when `subjectId` is set) and stamps token rows returned by the `sessionId` GSI. `issue` rejects a revoked session. Optional `revokeSessionOnReuse` cascades on reuse detection.
 - **Subject revocation** — `revokeSubject({ subjectId })` increments `generation` on `sub#<subjectId>` and stamps token rows returned by the `subjectId` GSI (logout all devices, password change, account suspension). A later `issue` stores the new generation and succeeds. Older tokens cannot be rotated.
-- **Structured errors** — `DynamodbRefreshTokenProviderValidateError` (invalid constructor options), `DynamodbRefreshTokenProviderInvalidError`, `DynamodbRefreshTokenProviderExpiredError`, `DynamodbRefreshTokenProviderRevokedError` (token, session, or subject generation), `DynamodbRefreshTokenProviderReusedError` (with optional `subjectId` / `sessionId`), and `DynamodbRefreshTokenProviderRotateError` (non-reuse rotate failure such as throttling or a transaction conflict; the token is not consumed and may be retried). All extend `DynamodbRefreshTokenProviderError`. Check a subclass before the base.
+- **Structured errors** — `DynamodbRefreshTokenProviderValidateError` (invalid constructor options), `DynamodbRefreshTokenProviderInvalidError`, `DynamodbRefreshTokenProviderExpiredError`, `DynamodbRefreshTokenProviderRevokedError` (token, session, or subject generation), `DynamodbRefreshTokenProviderReusedError` (with optional `subjectId` / `sessionId`), `DynamodbRefreshTokenProviderRotateError` (non-reuse rotate failure such as throttling or a transaction conflict; the token is not consumed and may be retried), and `DynamodbRefreshTokenProviderAbortError` (`abortSignal` aborted; marker and token `revokedAt` writes that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`). All extend `DynamodbRefreshTokenProviderError`. Check a subclass before the base.
 - **Utilities** — `sha256Hex` and `randomToken` for hashing and token generation aligned with the store.
 - **Injectable DynamoDB client** — pass an existing `DynamoDBDocumentClient`, or a `DynamoDBClientConfig` for credentials, retries, and request handlers.
 
@@ -74,7 +74,7 @@ const store = new DynamodbRefreshTokenProvider({
   pkPrefix: 'rt#',
   // translateConfig: { marshallOptions: { removeUndefinedValues: true } },
   // documentClient: existingDocumentClient,
-  // clientConfig: { maxAttempts: 3 },
+  // clientConfig: { maxAttempts: 5 }, // more retries when DynamoDB throttles
   // Optional: revoke every token in the session when reuse is detected (OAuth 2.0 BCP)
   // revokeSessionOnReuse: true,
   // reuseGraceSeconds: 30,
@@ -131,16 +131,14 @@ await store.revokeSubject({ subjectId: 'user-123' });
 
 ### DynamoDB client
 
-By default the provider builds a `DynamoDBClient` from the optional `region` and `endpoint` options, then wraps it with `DynamoDBDocumentClient.from`. When they are omitted, the AWS SDK resolves the region and the matching endpoint (including FIPS, dual-stack, and China partitions). That client uses a Node.js request handler with a **5 second connection timeout** and a **30 second request timeout**. Retries stay at the AWS SDK default (`maxAttempts` 3, standard retry mode) unless `clientConfig` sets them. `clientConfig.requestHandler` replaces the default handler. There is no library wall-clock timeout. Pass `abortSignal` on `issue`, `rotate`, `revoke`, `revokeSession`, or `revokeSubject` to cancel that operation across every DynamoDB request it has not sent yet. A cancel throws `DynamodbRefreshTokenProviderAbortError`. Marker writes and token `revokedAt` updates that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`. Pass `documentClient` to reuse an existing document client, including one created from an X-Ray-wrapped client; `region`, `endpoint`, and these timeouts are not applied in that case. Pass `clientConfig` to supply credentials, retries, or a request handler to the client this provider constructs. Do not set `documentClient` and `clientConfig` together.
+By default the provider builds a `DynamoDBClient` from the optional `region` and `endpoint` options, then wraps it with `DynamoDBDocumentClient.from`. When they are omitted, the AWS SDK resolves the region and the matching endpoint (including FIPS, dual-stack, and China partitions). That client uses a Node.js request handler with a **5 second connection timeout** and a **30 second request timeout**. Retries stay with the AWS SDK unless `clientConfig` sets them. `clientConfig.requestHandler` replaces the default handler. There is no library wall-clock timeout. Pass `abortSignal` on `issue`, `rotate`, `revoke`, `revokeSession`, or `revokeSubject` to cancel that operation across every DynamoDB request it has not sent yet. A cancel throws `DynamodbRefreshTokenProviderAbortError`. Marker writes and token `revokedAt` updates that already succeeded stay, and `revokeSession` / `revokeSubject` do not return `revokedCount`. Pass `documentClient` to reuse an existing document client, including one created from an X-Ray-wrapped client; `region`, `endpoint`, and these timeouts are not applied in that case. Pass `clientConfig` to supply credentials, retries, or a request handler to the client this provider constructs. Do not set `documentClient` and `clientConfig` together.
 
 ```typescript
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
 import { DynamodbRefreshTokenProvider } from 'dynamodb-refresh-token-provider';
 
-const documentClient = DynamoDBDocumentClient.from(
-  new DynamoDBClient({ maxAttempts: 3 }),
-);
+const documentClient = DynamoDBDocumentClient.from(new DynamoDBClient());
 
 const store = new DynamodbRefreshTokenProvider({
   tableName: 'your-refresh-token-table',
@@ -149,8 +147,9 @@ const store = new DynamodbRefreshTokenProvider({
 
 const storeWithConfig = new DynamodbRefreshTokenProvider({
   tableName: 'your-refresh-token-table',
+  // More retries when DynamoDB throttles.
   clientConfig: {
-    maxAttempts: 3,
+    maxAttempts: 5,
   },
 });
 ```
